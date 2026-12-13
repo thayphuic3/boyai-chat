@@ -143,77 +143,110 @@ textarea{flex:1;font:inherit;font-size:16px;color:var(--ink);background:var(--th
 </div>
 <div id="toast" hidden></div>
 
+<style>
+#diag{position:fixed;inset:0;background:rgba(0,0,0,.5);display:flex;align-items:flex-end;justify-content:center;z-index:9}
+#diag pre{background:var(--them);border-radius:12px;padding:10px;font-size:12px;line-height:1.45;max-height:46dvh;overflow:auto;white-space:pre-wrap;margin:10px 0}
+.dg{display:flex;gap:8px}.dg .big{margin-top:0}
+.linkb{border:0;background:none;color:var(--acc);font-weight:600;font-size:14px;padding:8px 0;min-height:40px}
+</style>
+<div id="diag" hidden>
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="dgt">
+    <h2 id="dgt">Nhật ký nghe giọng nói</h2>
+    <p class="sub" id="dginfo"></p>
+    <pre id="dglog"></pre>
+    <div class="dg"><button class="big" id="dgcopy">Sao chép</button><button class="big sec" id="dgclose">Đóng</button></div>
+    <button class="linkb" id="dgreset">Thử lại chế độ vừa ghi âm vừa nhận chữ</button>
+  </div>
+</div>
+
 <script>
 {
-// ===== CẤU HÌNH =====
-const LANG='vi-VN', SAMPLES=10, MIN_MS=600, CANCEL_PX=80, MAX_MS=120000, QUIET_MS=2000;
-const MATCH_MIN=0.78, MATCH_GAP=0.08;   // độ giống tối thiểu và khoảng cách với người thứ hai
+// ================= CẤU HÌNH =================
+const LANG='vi-VN';
+const SAMPLES=10;          // số lần thu giọng gọi nickname
+const MIN_MS=600;          // ghi ngắn hơn thì bỏ
+const CANCEL_PX=80;        // vuốt lên bao nhiêu px thì huỷ
+const MAX_MS=120000;       // tối đa 2 phút
+const QUIET_MS=2000;       // im lặng (theo âm lượng) bao lâu thì tự gửi
+const IDLE_MS=3500;        // không nhận thêm chữ bao lâu thì tự gửi (khi gió/ồn làm âm lượng không bao giờ "im")
+const NOTHING_MS=8000;     // rảnh tay mà không nghe thấy lời nào thì huỷ
+const MATCH_MIN=0.78, MATCH_GAP=0.08;
+const isAndroid=/Android/i.test(navigator.userAgent);
 
 const $=id=>document.getElementById(id);
 const fmt=s=>!isFinite(s)||s<0?'0:00':Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0');
 const now=()=>new Date().toLocaleTimeString('vi-VN',{hour:'2-digit',minute:'2-digit'});
 let tt;function say(s){const t=$('toast');t.textContent=s;t.hidden=false;clearTimeout(tt);tt=setTimeout(()=>t.hidden=true,2800);}
 function el(t,c,txt){const e=document.createElement(t);if(c)e.className=c;if(txt!=null)e.textContent=txt;return e;}
+const ls={get(k,d){try{const v=localStorage.getItem(k);return v==null?d:JSON.parse(v);}catch(_){return d;}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v));}catch(_){}}};
 
-// ===== Chuẩn hoá chữ & so khớp =====
+// ================= NHẬT KÝ (để tìm lỗi trên máy thật) =================
+const LOG=[];
+function log(s){LOG.push(new Date().toLocaleTimeString('vi-VN')+'  '+s);if(LOG.length>80)LOG.shift();if(!$('diag').hidden)drawLog();}
+function drawLog(){
+  $('dginfo').textContent=(isAndroid?'Android':'Không phải Android')+' · Nhận giọng: '+(SR?'có':'không')+' · Chế độ: '+(solo?'TÁCH (máy không cho vừa ghi âm vừa nhận chữ)':'song song');
+  $('dglog').textContent=LOG.slice().reverse().join('\n')||'Chưa có gì. Bật Rảnh tay hoặc giữ nút micro rồi nói thử.';
+}
+$('dgclose').onclick=()=>$('diag').hidden=true;
+$('dgcopy').onclick=()=>{navigator.clipboard.writeText($('dginfo').textContent+'\n'+LOG.join('\n')).then(()=>say('Đã sao chép nhật ký')).catch(()=>say('Không sao chép được'));};
+$('dgreset').onclick=()=>{solo=false;ls.set('boyai.solo',false);log('Người dùng bật lại chế độ song song');drawLog();say('Đã bật lại chế độ song song');};
+
+// ================= CHUẨN HOÁ CHỮ & SO KHỚP =================
 const plain=s=>[...s].map(c=>c.normalize('NFD').replace(/[̀-ͯ]/g,'').replace(/[đĐ]/,'d').toLowerCase()[0]||' ').join('');
 const norm=s=>plain(s).replace(/[^a-z0-9 ]/g,' ').replace(/\s+/g,' ').trim();
-const HEY='(?:hey|hay|hei|he|hi|hê|ê)';
+const HEY='(?:hey|hay|hei|he|hi|e)';
 const WAKE=/\b(hey|hay|hei|he|hi)\s*(boy|boi|bo i|bui)\s*(a\s*i|ai|ay|ei|e i)?\b/;
 function lev(a,b){const m=a.length,n=b.length;if(!m)return n;if(!n)return m;let p=Array.from({length:n+1},(_,i)=>i);for(let i=1;i<=m;i++){const c=[i];for(let j=1;j<=n;j++)c[j]=Math.min(p[j]+1,c[j-1]+1,p[j-1]+(a[i-1]===b[j-1]?0:1));p=c;}return p[n];}
 const sim=(a,b)=>1-lev(a,b)/Math.max(a.length,b.length,1);
-// điểm giống nhất giữa câu nghe được và một mẫu.
-// Chỉ xét ĐẦU câu (bỏ qua tối đa 1 từ đệm như "ờ"), vì "hay" là từ rất hay gặp
-// trong tiếng Việt: "hôm nay hay ăn cơm" không được hiểu là "Hey An".
-function score(heard,v,anywhere){
+// Chỉ xét ĐẦU câu (bỏ qua tối đa 1 từ đệm như "ờ"): "hôm nay hay ăn cơm" không phải "Hey An".
+function score(heard,v){
   if(!heard||!v)return 0;
   const hw=heard.split(' '),k=v.split(' ').length;let best=0;
-  for(let w=Math.max(1,k-1);w<=k+1;w++)for(let i=0;i+w<=hw.length&&(anywhere||i<=1);i++)best=Math.max(best,sim(hw.slice(i,i+w).join(' '),v));
+  for(let w=Math.max(1,k-1);w<=k+1;w++)for(let i=0;i+w<=hw.length&&i<=1;i++)best=Math.max(best,sim(hw.slice(i,i+w).join(' '),v));
   return best;
 }
-function variantsOf(c){return [...new Set([norm('hey '+c.nick),...c.variants])];}
-function matchContact(text,only){
+const variantsOf=c=>[...new Set([norm('hey '+c.nick),...c.variants])];
+function matchContact(text){
   const h=norm(text);if(!h)return null;
-  const rs=contacts.filter(c=>!only||only.includes(c)).map(c=>{let s=0,vv='';for(const v of variantsOf(c)){const x=score(h,v);if(x>s){s=x;vv=v;}}return{c,s,v:vv};}).sort((a,b)=>b.s-a.s);
+  const rs=contacts.map(c=>{let s=0,v='';for(const x of variantsOf(c)){const y=score(h,x);if(y>s){s=y;v=x;}}return{c,s,v};}).sort((a,b)=>b.s-a.s);
   if(!rs.length||rs[0].s<MATCH_MIN)return null;
-  if(rs[1]&&rs[0].s-rs[1].s<MATCH_GAP)return null;   // quá giống người khác → không đoán
+  if(rs[1]&&rs[0].s-rs[1].s<MATCH_GAP)return null;
   return rs[0];
 }
 
-// ===== Dữ liệu =====
+// ================= DỮ LIỆU =================
 const COLORS=['#ef6c00','#7b3fe4','#0f9d8a','#d81b60','#2d5bff'];
-let contacts;
-try{contacts=JSON.parse(localStorage.getItem('boyai.contacts')||'null');}catch(_){}
+let contacts=ls.get('boyai.contacts',null);
 if(!Array.isArray(contacts))contacts=[
   {id:'tuan',name:'Tuấn',nick:'Tuấn',variants:[],color:COLORS[0],msgs:[{me:false,text:'Chiều nay họp lúc 3 giờ nhé',time:'07:45'}]},
   {id:'an',name:'An',nick:'An',variants:[],color:COLORS[1],msgs:[{me:false,text:'Tối đi ăn không?',time:'08:02'}]}
 ];
-function save(){try{localStorage.setItem('boyai.contacts',JSON.stringify(contacts.map(c=>({...c,msgs:c.msgs.filter(m=>!m.url).slice(-50)}))));}catch(_){}}
+const save=()=>ls.set('boyai.contacts',contacts.map(c=>({...c,msgs:c.msgs.filter(m=>!m.url).slice(-50)})));
 let cur=null;
+let solo=ls.get('boyai.solo',false);   // máy không cho vừa ghi âm vừa nhận chữ
 
-// ===== Màn danh sách =====
+// ================= MÀN DANH SÁCH =================
 function renderList(){
   const L=$('list');L.textContent='';
   for(const c of contacts){
     const r=el('div','row');r.tabIndex=0;r.setAttribute('role','button');
     const av=el('div','av',c.name[0]);av.style.background=c.color;
-    const mid=el('div','mid');const b=el('b',null,c.name);
+    const mid=el('div','mid');
     const last=c.msgs[c.msgs.length-1];
-    const l=el('div','last',last?(last.me?'Bạn: ':'')+(last.url||last.voice?'🎤 Tin nhắn thoại':last.text):'');
-    const tg=el('span','tag'+(c.variants.length?'':' no'),c.variants.length?'Hey '+c.nick+' ✓':'Chưa thu giọng');
-    mid.append(b,l);
-    const nk=el('button','nk','Đổi nickname');
-    nk.onclick=e=>{e.stopPropagation();openTrain(c);};
+    mid.append(el('b',null,c.name),el('div','last',last?(last.me?'Bạn: ':'')+(last.url||last.voice?'🎤 Tin nhắn thoại':last.text):''));
+    const right=el('div');right.style.cssText='display:flex;flex-direction:column;align-items:flex-end;gap:6px';
+    const nk=el('button','nk','Đổi nickname');nk.onclick=e=>{e.stopPropagation();openTrain(c);};
+    right.append(el('span','tag'+(c.variants.length?'':' no'),c.variants.length?'Hey '+c.nick+' ✓':'Chưa thu giọng'),nk);
     r.onclick=()=>openChat(c);r.onkeydown=e=>{if(e.key==='Enter')openChat(c);};
-    const right=el('div');right.style.cssText='display:flex;flex-direction:column;align-items:flex-end;gap:6px';right.append(tg,nk);
     r.append(av,mid,right);L.append(r);
   }
   const tip=el('div','tip');
-  tip.innerHTML='<b>Cách dùng rảnh tay</b><ol><li>Bấm <b>Đổi nickname</b>, đặt tên gọi và thu giọng 10 lần</li><li>Bấm <b>👋 Rảnh tay</b> ở góc trên</li><li>Ở màn này, gọi <b>"Hey + nickname"</b>, app mở đúng khung chat và bắt đầu ghi</li><li>Ngừng nói 2 giây hoặc nói <b>"gửi đi"</b> để gửi</li></ol>';
-  L.append(tip);
+  tip.innerHTML='<b>Cách dùng rảnh tay</b><ol><li>Bấm <b>Đổi nickname</b>, đặt tên gọi và thu giọng 10 lần</li><li>Bấm <b>👋 Rảnh tay</b> ở góc trên</li><li>Gọi <b>"Hey + nickname"</b> rồi nói luôn nội dung</li><li>Ngừng nói 2 giây hoặc nói <b>"gửi đi"</b> để gửi</li></ol>';
+  const dg=el('button','linkb','🔧 Xem nhật ký nghe giọng nói');dg.onclick=()=>{drawLog();$('diag').hidden=false;};
+  tip.append(dg);L.append(tip);
 }
 function showList(){
-  if(recording)stop(false);
+  if(recording)endRec(false);
   cur=null;$('chatv').hidden=true;$('list').hidden=false;$('back').hidden=true;
   const hav=$('hav');hav.textContent='B';hav.style.background='#fff';hav.style.color='var(--acc)';
   $('htitle').textContent='BoyAI Chat';$('hsub').textContent='Gọi "Hey + nickname" để mở đúng khung chat';
@@ -221,38 +254,35 @@ function showList(){
 }
 $('back').onclick=showList;
 
-// ===== Màn chat =====
+// ================= MÀN CHAT =================
 let playing=null;
 function openChat(c){
   cur=c;$('list').hidden=true;$('chatv').hidden=false;$('back').hidden=false;
   const hav=$('hav');hav.textContent=c.name[0];hav.style.background=c.color;hav.style.color='#fff';
   $('htitle').textContent=c.name;$('hsub').textContent='Nickname: Hey '+c.nick;
-  const ch=$('chat');ch.textContent='';
-  for(const m of c.msgs)drawMsg(m);
-  scroll();
+  $('chat').textContent='';for(const m of c.msgs)drawMsg(m);scroll();
 }
 function drawMsg(m){
   const ch=$('chat'),d=el('div','msg'+(m.me?' me':''));
-  if(m.sys){ch.append(el('div','sys',m.text));return;}
   if(m.url){
     const b=el('div','bub voice');b.append(player(m));
     const tr=el('button','tr','Aa Dịch sang chữ'),box=el('div','txt');box.hidden=true;
     tr.onclick=()=>{
       if(!box.hidden){box.hidden=true;tr.textContent='Aa Dịch sang chữ';return;}
-      box.textContent=m.text&&m.text.trim()?m.text.trim():(m.sttOk?'Không nghe rõ lời nào trong đoạn này.':'Trình duyệt này không chuyển giọng nói sang chữ được (thử Chrome).');
+      box.textContent=m.text&&m.text.trim()?m.text.trim():(m.sttOk?'Không nghe rõ lời nào trong đoạn này.':'Máy này không nhận chữ được khi đang ghi âm. Mở 🔧 Nhật ký để xem chi tiết.');
       box.hidden=false;tr.textContent='Ẩn chữ';scroll();
     };
     d.append(b,tr,box);
-  }else d.append(el('div','bub',m.voice?'🎤 Tin nhắn thoại (đã gửi trước đó)':m.text));
+  }else d.append(el('div','bub',(m.spoken?'🎤 ':'')+(m.voice?'Tin nhắn thoại (đã gửi trước đó)':m.text)));
   d.append(el('span','time',m.time||''));ch.append(d);
 }
-function push(m){m.time=now();cur.msgs.push(m);drawMsg(m);scroll();save();}
+function deliver(m,to){m.time=now();to.msgs.push(m);save();if(cur===to){drawMsg(m);scroll();}}
 function scroll(){const ch=$('chat');ch.scrollTop=ch.scrollHeight;}
 function player(v){
   const w=el('div','pl'),a=new Audio(v.url);a.preload='metadata';
   const btn=el('button','pp','▶');btn.setAttribute('aria-label','Phát');
-  const bar=el('div','bar');
-  const N=28,bars=[];for(let i=0;i<N;i++){const b=document.createElement('b');b.style.height=(18+((v.wave&&v.wave[i])||0.3)*82)+'%';bar.append(b);bars.push(b);}
+  const bar=el('div','bar'),N=28,bars=[];
+  for(let i=0;i<N;i++){const b=document.createElement('b');b.style.height=(18+((v.wave&&v.wave[i])||0.3)*82)+'%';bar.append(b);bars.push(b);}
   const t=el('span','t',fmt(v.dur));
   const paint=()=>{const p=a.currentTime/(isFinite(a.duration)&&a.duration?a.duration:v.dur||1);bars.forEach((b,i)=>b.classList.toggle('on',i/N<p));t.textContent=fmt(a.currentTime||v.dur);};
   a.ontimeupdate=paint;a.onplay=()=>btn.textContent='❚❚';a.onpause=()=>btn.textContent='▶';
@@ -262,162 +292,256 @@ function player(v){
   w.append(btn,bar,t);return w;
 }
 
-// ===== Gửi chữ =====
+// ================= GỬI CHỮ =================
 const txt=$('txt'),mic=$('mic'),send=$('send'),recbar=$('recbar'),rt=$('rt'),hint=$('hint'),live=$('live');
 function upd(){const has=!!txt.value.trim();send.hidden=!has;mic.hidden=has;txt.style.height='auto';txt.style.height=Math.min(txt.scrollHeight,140)+'px';}
 txt.addEventListener('input',upd);
 txt.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendText();}});
 send.onclick=sendText;
-function sendText(){const v=txt.value.trim();if(!v||!cur)return;push({me:true,text:v});txt.value='';upd();}
+function sendText(){const v=txt.value.trim();if(!v||!cur)return;deliver({me:true,text:v},cur);txt.value='';upd();}
 
-// ===== Ghi âm =====
-let held=false,stream=null,rec=null,chunks=[],t0=0,timer=null,startY=0,cancelled=false,recording=false;
-let sr=null,srText='',srPartial='',srOk=false,actx=null,wave=[],level=null,lastLoud=0;
-const mime=['audio/webm;codecs=opus','audio/webm','audio/mp4','audio/ogg'].find(m=>window.MediaRecorder&&MediaRecorder.isTypeSupported&&MediaRecorder.isTypeSupported(m))||'';
+// ================= MICRO =================
+// Chỉ mở micro khi đang ghi và trả lại ngay sau đó, để bộ nhận giọng nói
+// của Chrome không phải tranh micro với trang (nguyên nhân hay gây "nghe chập chờn" trên Android).
 const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+const mime=['audio/webm;codecs=opus','audio/webm','audio/mp4','audio/ogg'].find(m=>window.MediaRecorder&&MediaRecorder.isTypeSupported&&MediaRecorder.isTypeSupported(m))||'';
+let stream=null,micOk=ls.get('boyai.mic',false),actx=null;
 async function getStream(){
   if(stream&&stream.active)return stream;
-  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia)throw new Error('nomedia');
-  stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true}});
+  stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true,channelCount:1}});
   return stream;
 }
+function releaseStream(){if(stream){stream.getTracks().forEach(t=>t.stop());stream=null;}}
+function audioCtx(){try{actx=actx||new (window.AudioContext||window.webkitAudioContext)();if(actx.state==='suspended')actx.resume();}catch(_){}return actx;}
+function beep(f){const a=audioCtx();if(!a)return;try{const o=a.createOscillator(),g=a.createGain();o.frequency.value=f;g.gain.setValueAtTime(.18,a.currentTime);g.gain.exponentialRampToValueAtTime(.001,a.currentTime+.2);o.connect(g).connect(a.destination);o.start();o.stop(a.currentTime+.2);}catch(_){}}
+const buzz=p=>{try{navigator.vibrate&&navigator.vibrate(p);}catch(_){}};
+async function askMic(){
+  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia)throw new Error('nomedia');
+  await getStream();releaseStream();micOk=true;ls.set('boyai.mic',true);
+}
+const micErr=()=>say(location.protocol==='https:'||location.hostname==='localhost'?'Bạn chưa cho phép dùng micro':'Cần mở trang qua https để dùng micro');
+
+// ================= BỘ NGHE (một bộ duy nhất cho mọi việc) =================
+// Android: continuous=false + tự bật lại sau mỗi câu. Chế độ continuous trên Chrome Android
+// hay trả kết quả lặp và tự ngắt thất thường, nên bật lại từng câu ổn định hơn.
+let ear=null,earMode='off',earPaused=false;
+let finals=[],partial='',lastFinal='',cut=0,lastSpeech=0,heardAny=false;
+function earWant(mode){
+  earMode=mode;
+  if(mode==='dictate'){finals=[];partial='';lastFinal='';}
+  if(!ear&&!earPaused)earLaunch();
+}
+function earLaunch(){
+  if(!SR||earMode==='off')return;
+  const r=new SR();ear=r;
+  r.lang=LANG;r.continuous=!isAndroid;r.interimResults=true;r.maxAlternatives=isAndroid?3:5;
+  r.onstart=()=>log('▶ bắt đầu nghe ('+earMode+')');
+  r.onresult=e=>{
+    for(let i=e.resultIndex;i<e.results.length;i++){
+      const res=e.results[i],alts=[];
+      for(let j=0;j<res.length;j++)if(res[j].transcript.trim())alts.push(res[j].transcript.trim());
+      if(alts.length)heard(alts,res.isFinal);
+    }
+  };
+  r.onerror=e=>{
+    log('✖ lỗi: '+e.error);
+    if(e.error==='not-allowed'||e.error==='service-not-allowed'){if(ear===r)ear=null;pause();}
+    else if(e.error==='audio-capture'&&recording&&!textOnly)markSolo('bộ nhận chữ không lấy được micro khi đang ghi âm');
+  };
+  r.onend=()=>{
+    if(ear!==r)return;ear=null;
+    if(earMode==='off'||earPaused)return;
+    setTimeout(()=>{if(!ear&&earMode!=='off'&&!earPaused)earLaunch();},isAndroid?120:40);
+  };
+  try{r.start();}catch(err){log('✖ không bật được: '+err.message);ear=null;if(hands)pause();}
+}
+function earStop(){earMode='off';const r=ear;ear=null;try{r&&r.abort();}catch(_){}}
+
+function heard(alts,final){
+  lastSpeech=Date.now();
+  if(earMode==='wait'){
+    if(recording||training)return;
+    // 1) "Hey + nickname": thử cả các phương án máy đoán (alternatives)
+    for(const a of alts){
+      const m=matchContact(a);
+      if(m){log('✓ "'+a+'" → '+m.c.name+' ('+m.s.toFixed(2)+')');if(cur!==m.c)openChat(m.c);startHands(a,final,m.v.split(' ').length);return;}
+    }
+    // 2) "Hey BoyAI": ghi vào khung chat đang mở
+    for(const a of alts){
+      const w=plain(a).match(WAKE);
+      if(w&&w.index<6){
+        if(cur){log('✓ "'+a+'" → Hey BoyAI');startHands(a,final,-1);}
+        else if(final){log('· "'+a+'" (đang ở danh sách)');say('Đang ở danh sách: hãy gọi "Hey + nickname"');}
+        return;
+      }
+    }
+    if(final)log('· nghe: "'+alts.join(' | ')+'"');
+    return;
+  }
+  if(earMode==='dictate'){
+    heardAny=true;
+    const t=applyCut(alts[0]);
+    if(final){if(t&&t!==lastFinal){finals.push(t);lastFinal=t;}partial='';cut=0;}
+    else partial=t;
+    const show=transcript();live.hidden=!show;live.textContent=show;
+    if(recKind==='hands'&&recording&&SEND_WORDS.test(plain(show))){
+      if(final)finals[finals.length-1]=dropSend(finals[finals.length-1]);
+      else partial=dropSend(partial);
+      endRec(true);
+    }
+  }
+}
+// bỏ lời gọi ở đầu câu đang nói
+function applyCut(t){
+  let r=t;
+  if(cut===-1){const w=plain(t).match(WAKE);if(w&&w.index<6)r=t.slice(w.index+w[0].length);}
+  else if(cut>0)r=t.split(/\s+/).slice(cut).join(' ');
+  else return t;
+  // bỏ tiếng gọi đệm ngay sau lời gọi: "Hey An ơi, ..." → "..."
+  return r.replace(/^[\s,.!]+/,'').replace(/^(ơi|ới|à|ạ|nè)\b[\s,.!]*/i,'');
+}
+const SEND_WORDS=/\bgui di[\s.!]*$/;
+const dropSend=s=>s.replace(/\s*\S+\s+\S+[\s.!]*$/,'');
+const transcript=()=>[...finals,partial].filter(Boolean).join(' ').replace(/\s+/g,' ').trim();
+
+// ================= GHI ÂM =================
+let recording=false,recKind='',textOnly=false,rec=null,chunks=[],t0=0,timer=null,level=null,wave=[],lastLoud=0,loudMs=0,floorLv=0,target=null;
+let held=false,startY=0,cancelled=false,warnedSolo=false;
+function markSolo(why){
+  if(solo)return;solo=true;ls.set('boyai.solo',true);log('⚠ chuyển chế độ TÁCH: '+why);
+  if(!warnedSolo){warnedSolo=true;say('Máy này không vừa ghi âm vừa nhận chữ được. Đã tự chuyển chế độ phù hợp.');}
+}
+async function beginRec(kind){
+  if(recording||!cur)return;
+  recording=true;recKind=kind;target=cur;cancelled=false;
+  textOnly=solo&&kind==='hands';        // máy "tách": rảnh tay gửi chữ
+  const useEar=SR&&!(solo&&kind==='hold');  // máy "tách": giữ nút chỉ ghi âm
+  heardAny=false;wave=[];chunks=[];loudMs=0;floorLv=0;t0=Date.now();lastSpeech=t0;lastLoud=t0;
+  mic.classList.add('rec');recbar.hidden=false;recbar.classList.remove('cancel');
+  hint.textContent=kind==='hands'?'Ngừng nói 2 giây hoặc nói "gửi đi"':'↑ Vuốt lên để huỷ';
+  rt.textContent='0:00';txt.style.visibility='hidden';buzz(30);
+  timer=setInterval(tick,200);
+  if(useEar&&earMode!=='dictate')earWant('dictate');
+  if(!useEar&&kind==='hold'&&earMode!=='wait')earStop();
+  if(textOnly){log('● ghi (chỉ chữ)');return;}
+  try{await getStream();}catch(_){micErr();recording=false;cleanupUI();clearInterval(timer);return;}
+  if(!recording){releaseStream();return;}
+  try{rec=new MediaRecorder(stream,mime?{mimeType:mime}:undefined);}catch(err){log('✖ MediaRecorder: '+err.message);rec=null;}
+  if(rec){rec.ondataavailable=e=>{if(e.data&&e.data.size)chunks.push(e.data);};rec.start(250);}
+  meter();
+  log('● ghi âm'+(useEar?' + nhận chữ':'')+' ('+(rec&&rec.mimeType||mime||'?')+')');
+}
+function meter(){
+  const a=audioCtx();if(!a||!stream)return;
+  try{
+    const src=a.createMediaStreamSource(stream),an=a.createAnalyser();an.fftSize=512;src.connect(an);
+    const buf=new Float32Array(an.fftSize);let n=0,sum=0;
+    level=setInterval(()=>{
+      an.getFloatTimeDomainData(buf);let s=0;for(const x of buf)s+=x*x;
+      const lv=Math.min(1,Math.sqrt(s/buf.length)*5);wave.push(lv);
+      // 0.4 giây đầu: đo tiếng ồn nền để đặt ngưỡng "đang nói" theo môi trường
+      if(n<4){sum+=lv;n++;floorLv=sum/n;return;}
+      const thr=Math.max(0.06,floorLv*2.2);
+      if(lv>thr){lastLoud=Date.now();loudMs+=100;}
+    },100);
+  }catch(_){}
+}
+function tick(){
+  const t=Date.now(),el_=t-t0;rt.textContent=fmt(el_/1000);
+  if(el_>=MAX_MS)return endRec(true);
+  // phát hiện máy không cho vừa ghi âm vừa nhận chữ: nói to >2.5 giây mà không ra chữ nào
+  if(!textOnly&&rec&&SR&&earMode==='dictate'&&!heardAny&&loudMs>2500)markSolo('nói to 2,5 giây mà không ra chữ');
+  if(recKind!=='hands')return;
+  if(!heardAny&&el_>NOTHING_MS){log('· không nghe thấy lời nào, huỷ');return endRec(false);}
+  if(el_<1500)return;
+  const quietAudio=!textOnly&&rec&&t-lastLoud>QUIET_MS&&t-lastSpeech>1200;
+  const quietText=heardAny&&t-lastSpeech>(textOnly?2200:IDLE_MS);
+  if(quietAudio||quietText)endRec(true);
+}
+function cleanupUI(){mic.classList.remove('rec','cancel');recbar.hidden=true;live.hidden=true;txt.style.visibility='';}
+function endRec(keep){
+  if(!recording)return;
+  recording=false;clearInterval(timer);clearInterval(level);cleanupUI();
+  const ms=Date.now()-t0,to=target,kind=recKind,r=rec,wasText=textOnly;rec=null;
+  log('■ dừng ('+(keep?'gửi':'huỷ')+', '+(ms/1000).toFixed(1)+'s)');
+  // chờ bộ nghe chốt nốt chữ cuối rồi mới gửi
+  const drain=new Promise(res=>setTimeout(res,SR&&earMode==='dictate'?700:0));
+  const wav=wave.slice();
+  const stopped=new Promise(res=>{if(!r||r.state==='inactive')return res();r.onstop=()=>res();try{r.stop();}catch(_){res();}});
+  Promise.all([drain,stopped]).then(()=>{
+    releaseStream();
+    const text=transcript(),ok=heardAny;
+    // trả bộ nghe về chế độ chờ (rảnh tay) hoặc tắt
+    if(hands){finals=[];partial='';earWant('wait');}else earStop();
+    if(kind==='hands')setTimeout(()=>{if(hands&&!recording)hfUI();},0);
+    if(!keep){say('Đã huỷ');return;}
+    if(kind==='hold'&&ms<MIN_MS){say('Giữ nút lâu hơn để ghi âm');return;}
+    // rảnh tay mà cả câu đã nói xong trước khi kịp ghi âm → gửi chữ
+    if(wasText||!chunks.length||(kind==='hands'&&ms<1500)){
+      if(text){deliver({me:true,text,spoken:true},to);done(kind,to);}else say('Không nghe rõ, thử lại nhé');
+      return;
+    }
+    // micro trả về im lặng tuyệt đối nhưng bộ nghe vẫn ra chữ → máy "tách", gửi chữ thay vì đoạn câm
+    const silent=wav.length>5&&Math.max(...wav)<0.02;
+    if(silent&&text){markSolo('đoạn ghi âm bị câm');deliver({me:true,text,spoken:true},to);done(kind,to);return;}
+    const blob=new Blob(chunks,{type:(r&&r.mimeType)||mime||'audio/webm'});
+    deliver({me:true,url:URL.createObjectURL(blob),voice:true,dur:ms/1000,text,sttOk:!!SR&&ok,wave:squash(wav,28)},to);
+    done(kind,to);
+    // TODO: tải blob lên server để người nhận nghe được
+  });
+}
+function done(kind,to){if(kind==='hands'){beep(660);buzz([30,40,30]);say('Đã gửi cho '+to.name);}}
+function squash(a,n){if(!a.length)return[];const o=[];for(let i=0;i<n;i++){const s=Math.floor(i*a.length/n),e=Math.max(s+1,Math.floor((i+1)*a.length/n));let m=0;for(let j=s;j<e;j++)m=Math.max(m,a[j]||0);o.push(m);}return o;}
+
+// ----- Giữ nút để ghi -----
 mic.addEventListener('contextmenu',e=>e.preventDefault());
 mic.addEventListener('pointerdown',async e=>{
   e.preventDefault();if(recording)return;held=true;
-  if(!window.MediaRecorder){say('Trình duyệt này không hỗ trợ ghi âm');return;}
-  const first=!stream;
-  try{await getStream();}catch(_){say(location.protocol==='https:'||location.hostname==='localhost'?'Bạn chưa cho phép dùng micro':'Cần mở trang qua https để dùng micro');return;}
-  if(first&&!held){say('Đã bật micro. Giữ nút lại để ghi âm');return;}
-  startY=e.clientY;cancelled=false;try{mic.setPointerCapture(e.pointerId);}catch(_){}
-  start();
+  if(!window.MediaRecorder&&!SR){say('Trình duyệt này không hỗ trợ ghi âm');return;}
+  if(!micOk){try{await askMic();}catch(_){micErr();return;}if(!held){say('Đã bật micro. Giữ nút lại để ghi âm');return;}}
+  startY=e.clientY;try{mic.setPointerCapture(e.pointerId);}catch(_){}
+  beginRec('hold');
 });
 mic.addEventListener('pointermove',e=>{
-  if(!recording||handsRec)return;
+  if(!recording||recKind!=='hold')return;
   const up=startY-e.clientY>CANCEL_PX;
-  if(up!==cancelled){cancelled=up;mic.classList.toggle('cancel',up);recbar.classList.toggle('cancel',up);hint.textContent=up?'Thả tay để huỷ':'↑ Vuốt lên để huỷ';if(navigator.vibrate)navigator.vibrate(15);}
+  if(up!==cancelled){cancelled=up;mic.classList.toggle('cancel',up);recbar.classList.toggle('cancel',up);hint.textContent=up?'Thả tay để huỷ':'↑ Vuốt lên để huỷ';buzz(15);}
 });
-mic.addEventListener('pointerup',()=>{held=false;if(recording&&!handsRec)stop(!cancelled);});
-mic.addEventListener('pointercancel',()=>{held=false;if(recording&&!handsRec)stop(false);});
+mic.addEventListener('pointerup',()=>{held=false;if(recording&&recKind==='hold')endRec(!cancelled);});
+mic.addEventListener('pointercancel',()=>{held=false;if(recording&&recKind==='hold')endRec(false);});
 
-function start(){
-  recording=true;chunks=[];wave=[];srText='';srPartial='';srOk=false;
-  rec=new MediaRecorder(stream,mime?{mimeType:mime}:undefined);
-  rec.ondataavailable=e=>{if(e.data&&e.data.size)chunks.push(e.data);};
-  rec.start(250);t0=Date.now();
-  mic.classList.add('rec');recbar.hidden=false;recbar.classList.remove('cancel');hint.textContent=handsRec?'Ngừng nói 2 giây hoặc nói "gửi đi"':'↑ Vuốt lên để huỷ';rt.textContent='0:00';txt.style.visibility='hidden';
-  if(navigator.vibrate)navigator.vibrate(30);
-  timer=setInterval(()=>{const ms=Date.now()-t0;rt.textContent=fmt(ms/1000);if(ms>=MAX_MS)stop(true);},200);
-  meter();
-  if(!handsRec)listen();else sr=null;
-}
-function meter(){
-  try{
-    actx=actx||new (window.AudioContext||window.webkitAudioContext)();if(actx.state==='suspended')actx.resume();
-    const src=actx.createMediaStreamSource(stream),an=actx.createAnalyser();an.fftSize=256;src.connect(an);
-    const buf=new Uint8Array(an.fftSize);lastLoud=Date.now();
-    level=setInterval(()=>{an.getByteTimeDomainData(buf);let s=0;for(const x of buf){const v=(x-128)/128;s+=v*v;}const lv=Math.min(1,Math.sqrt(s/buf.length)*4);wave.push(lv);
-      if(lv>0.12)lastLoud=Date.now();
-      if(handsRec&&Date.now()-t0>1500&&Date.now()-lastLoud>QUIET_MS)stop(true);},100);
-  }catch(_){}
-}
-function listen(){
-  if(!SR)return;
-  try{
-    sr=new SR();sr.lang=LANG;sr.continuous=true;sr.interimResults=true;
-    sr.onresult=e=>{srOk=true;let f='',p='';for(let i=0;i<e.results.length;i++){const r=e.results[i];if(r.isFinal)f+=r[0].transcript+' ';else p+=r[0].transcript;}srText=f;srPartial=p;const s=(f+p).trim();live.hidden=!s;live.textContent=s;};
-    sr.onstart=()=>{srOk=true;};sr.onerror=()=>{};
-    sr.onend=()=>{if(recording&&!handsRec){try{sr.start();}catch(_){}}};
-    sr.start();
-  }catch(_){sr=null;}
-}
-function stop(keep){
-  if(!recording)return;
-  const wasHands=handsRec;handsRec=false;if(wasHands)floor=lastLen;
-  recording=false;clearInterval(timer);clearInterval(level);
-  mic.classList.remove('rec','cancel');recbar.hidden=true;live.hidden=true;txt.style.visibility='';
-  const ms=Date.now()-t0,to=cur;
-  if(sr){try{sr.stop();}catch(_){}}
-  const doneSR=new Promise(r=>{if(!sr)return r();sr.onend=()=>r();setTimeout(r,1200);});
-  rec.onstop=async()=>{
-    if(!keep){say('Đã huỷ ghi âm');return;}
-    if(ms<MIN_MS){say('Giữ nút lâu hơn để ghi âm');return;}
-    await doneSR;
-    const blob=new Blob(chunks,{type:rec.mimeType||mime||'audio/webm'});
-    const m={me:true,url:URL.createObjectURL(blob),voice:true,dur:ms/1000,text:(srText+' '+srPartial).trim(),sttOk:!!SR&&srOk,wave:squash(wave,28)};
-    if(cur===to)push(m);else{m.time=now();to.msgs.push(m);save();}
-    if(wasHands){beep(660);say('Đã gửi cho '+to.name);}
-    // TODO: tải blob lên server để người nhận nghe được
-  };
-  try{rec.stop();}catch(_){}
-}
-function squash(a,n){if(!a.length)return[];const o=[];for(let i=0;i<n;i++){const s=Math.floor(i*a.length/n),e=Math.max(s+1,Math.floor((i+1)*a.length/n));let m=0;for(let j=s;j<e;j++)m=Math.max(m,a[j]||0);o.push(m);}return o;}
-function beep(f){try{actx=actx||new (window.AudioContext||window.webkitAudioContext)();const o=actx.createOscillator(),g=actx.createGain();o.frequency.value=f;g.gain.setValueAtTime(.2,actx.currentTime);g.gain.exponentialRampToValueAtTime(.001,actx.currentTime+.25);o.connect(g).connect(actx.destination);o.start();o.stop(actx.currentTime+.25);}catch(_){}}
-
-// ===== Rảnh tay: một bộ nghe chạy liên tục =====
-let hands=false,handsRec=false,paused=false,ear=null,wakeLock=null,floor=0,lastLen=0,wakeIdx=0,cutWords=0,training=false;
+// ================= RẢNH TAY =================
+let hands=false,paused=false,wakeLock=null,training=false;
 const hf=$('hf');
 function hfUI(){hf.classList.toggle('on',hands&&!paused);hf.setAttribute('aria-pressed',hands);hf.textContent=!hands?'👋 Rảnh tay':paused?'👆 Nghe tiếp':'👂 Đang chờ';}
-function makeEar(){
-  const r=new SR();r.lang=LANG;r.continuous=true;r.interimResults=true;
-  r.onresult=e=>{
-    lastLen=e.results.length;
-    if(!recording){
-      const from=Math.max(e.resultIndex,floor);let s='';
-      for(let i=from;i<e.results.length;i++)s+=e.results[i][0].transcript+' ';
-      // 1) "Hey + nickname" ở đầu một câu → mở đúng khung chat
-      for(let i=from;i<e.results.length;i++){
-        const m=matchContact(e.results[i][0].transcript);
-        if(m){wakeIdx=i;cutWords=m.v.split(' ').length;if(cur!==m.c)openChat(m.c);wakeHit();return;}
-      }
-      // 2) "Hey BoyAI" → ghi vào khung chat đang mở
-      if(WAKE.test(plain(s))){
-        if(cur){wakeIdx=from;cutWords=0;wakeHit();}
-        else{floor=e.results.length;say('Đang ở danh sách: hãy gọi "Hey + nickname"');}
-      }
-      return;
-    }
-    if(!handsRec)return;
-    srOk=true;let all='';
-    for(let i=wakeIdx;i<e.results.length;i++)all+=e.results[i][0].transcript+' ';
-    let words=all.trim().split(/\s+/);
-    if(cutWords)words=words.slice(cutWords);
-    else{const w=plain(all).match(WAKE);if(w&&w.index<6)words=all.slice(w.index+w[0].length).trim().split(/\s+/);}
-    const show=words.join(' ').trim();
-    srText=show;srPartial='';live.hidden=!show;live.textContent=show;
-    if(/\bgui di[\s.!]*$/.test(plain(show))){srText=show.replace(/\s*\S+\s+\S+[\s.!]*$/,'');stop(true);}
-  };
-  r.onerror=e=>{if(e.error==='not-allowed'||e.error==='service-not-allowed')pause();else if(e.error!=='no-speech'&&e.error!=='aborted')say('Lỗi nghe: '+e.error);};
-  r.onend=()=>{floor=0;lastLen=0;wakeIdx=0;if(!hands||paused||training||ear!==r)return;try{r.start();}catch(_){pause();}};
-  return r;
+function pause(){if(!hands)return;paused=true;earPaused=true;hfUI();buzz([60,60,60]);log('⏸ tạm dừng, cần chạm để nghe tiếp');}
+function startHands(a,final,n){
+  cut=n;earMode='dictate';finals=[];partial='';lastFinal='';
+  if(final){const rest=applyCut(a);if(rest){finals.push(rest);lastFinal=rest;}cut=0;}
+  beep(880);buzz([40,60,40]);
+  const p=beginRec('hands');
+  heardAny=finals.length>0;
+  // cả câu "Hey An ơi anh tới rồi gửi đi" nói một hơi → gửi luôn
+  if(finals.length&&SEND_WORDS.test(plain(finals[finals.length-1]))){finals[finals.length-1]=dropSend(finals[finals.length-1]);p.then(()=>endRec(true));}
 }
-function pause(){if(!hands)return;paused=true;hfUI();if(navigator.vibrate)navigator.vibrate([60,60,60]);}
-async function wakeHit(){
-  if(!hands||recording||!cur)return;
-  beep(880);if(navigator.vibrate)navigator.vibrate([40,60,40]);
-  try{await getStream();}catch(_){say('Không mở được micro');return;}
-  if(!hands||recording)return;
-  cancelled=false;handsRec=true;start();
-}
-async function earOn(){
-  try{actx=actx||new (window.AudioContext||window.webkitAudioContext)();actx.resume();}catch(_){}
-  try{wakeLock=await navigator.wakeLock.request('screen');}catch(_){}
-  paused=false;floor=0;lastLen=0;if(!ear)ear=makeEar();
-  try{ear.start();}catch(_){}
-  hfUI();
-}
-function earOff(){const r=ear;ear=null;try{r&&r.abort();}catch(_){}}
+async function keepAwake(){try{wakeLock=await navigator.wakeLock.request('screen');}catch(_){}}
 hf.onclick=async()=>{
-  if(hands&&paused){earOn();return;}
-  if(hands){hands=false;paused=false;hfUI();earOff();if(recording)stop(false);try{wakeLock&&wakeLock.release();}catch(_){}wakeLock=null;say('Đã tắt rảnh tay');return;}
-  if(!SR||!window.MediaRecorder){say('Rảnh tay cần Chrome để chạy');return;}
-  try{await getStream();}catch(_){say('Bạn chưa cho phép dùng micro');return;}
-  hands=true;await earOn();
+  audioCtx();
+  if(hands&&paused){paused=false;earPaused=false;hfUI();if(!recording)earWant('wait');log('▶ nghe tiếp');return;}
+  if(hands){hands=false;paused=false;earPaused=false;if(recording)endRec(false);earStop();hfUI();try{wakeLock&&wakeLock.release();}catch(_){}wakeLock=null;say('Đã tắt rảnh tay');return;}
+  if(!SR){say('Rảnh tay cần Chrome để chạy');return;}
+  try{await askMic();}catch(_){micErr();return;}
+  hands=true;paused=false;earPaused=false;hfUI();keepAwake();earWant('wait');
   const ready=contacts.filter(c=>c.variants.length).map(c=>'Hey '+c.nick);
-  say(ready.length?'Đang nghe: '+ready.join(', '):'Chưa ai được thu giọng, gọi "Hey + nickname" vẫn được nhưng kém chính xác');
+  say(ready.length?'Đang nghe: '+ready.join(', '):'Chưa ai được thu giọng, vẫn gọi được nhưng kém chính xác');
 };
-document.addEventListener('visibilitychange',()=>{if(hands&&document.visibilityState==='visible'){try{navigator.wakeLock.request('screen').then(l=>wakeLock=l).catch(()=>{});}catch(_){}if(!paused&&ear){try{ear.start();}catch(_){}}}});
+document.addEventListener('visibilitychange',()=>{
+  if(document.visibilityState!=='visible'||!hands)return;
+  keepAwake();
+  if(!paused&&!ear&&!recording)earWant('wait');
+});
 
-// ===== Thu giọng gọi nickname 10 lần =====
+// ================= THU GIỌNG GỌI NICKNAME =================
 let tc=null,tsr=null,samples=[],tdone=false;
 const train=$('train');
 function openTrain(c){
@@ -425,13 +549,13 @@ function openTrain(c){
   $('nick').value=c.nick;$('step1').hidden=false;$('step2').hidden=true;train.hidden=false;setTimeout(()=>$('nick').focus(),50);
 }
 $('tcancel').onclick=closeTrain;$('tstop').onclick=closeTrain;
-function closeTrain(){stopTrainSR();train.hidden=true;training=false;if(hands)earOn();}
+function closeTrain(){tdone=true;stopTrainSR();train.hidden=true;training=false;if(hands&&!paused){earPaused=false;earWant('wait');}}
 function stopTrainSR(){const r=tsr;tsr=null;try{r&&r.abort();}catch(_){}}
 $('tgo').onclick=async()=>{
   const n=$('nick').value.trim();if(!n){say('Nhập nickname trước');return;}
   if(!SR){say('Trình duyệt này không nghe giọng nói được, hãy dùng Chrome');return;}
-  try{await getStream();}catch(_){say('Bạn chưa cho phép dùng micro');return;}
-  training=true;earOff();
+  try{await askMic();}catch(_){micErr();return;}
+  training=true;earStop();
   samples=[];tdone=false;
   $('tsay').textContent='"Hey '+n+'"';$('step1').hidden=true;$('step2').hidden=false;
   $('tres').textContent='';$('tsave').hidden=true;$('tmore').hidden=true;$('tstop').textContent='Huỷ';
@@ -441,47 +565,47 @@ $('tmore').onclick=()=>{$('tmore').hidden=true;trainListen();};
 function drawProg(){
   $('tprog').innerHTML=Array.from({length:SAMPLES},(_,i)=>'<i class="'+(i<samples.length?'on':'')+'"></i>').join('');
   $('tcnt').textContent=samples.length+' / '+SAMPLES;
-  const ul=$('samples');ul.textContent='';for(const s of samples)ul.append(el('li',null,s));
+  const ul=$('samples');ul.textContent='';for(const s of samples)ul.append(el('li',null,s.main));
 }
 function trainListen(){
-  const r=new SR();tsr=r;r.lang=LANG;r.continuous=true;r.interimResults=true;
+  const r=new SR();tsr=r;r.lang=LANG;r.continuous=!isAndroid;r.interimResults=true;r.maxAlternatives=3;
   r.onresult=e=>{
     let part='';
     for(let i=e.resultIndex;i<e.results.length;i++){
       const x=e.results[i];
       if(!x.isFinal){part+=x[0].transcript;continue;}
       // một câu có thể chứa nhiều lần "hey ..." → tách ra
-      const n=norm(x[0].transcript);if(!n)continue;
-      const parts=n.split(new RegExp('(?=\\b'+HEY+'\\b)')).map(s=>s.trim()).filter(s=>s.split(' ').length>=1);
-      for(const p of parts){if(samples.length<SAMPLES&&p.length>=2){samples.push(p);beep(990);if(navigator.vibrate)navigator.vibrate(20);}}
+      const pieces=norm(x[0].transcript).split(new RegExp('(?=\\b'+HEY+'\\b)')).map(s=>s.trim()).filter(s=>s.length>=2);
+      const alt=x.length>1?norm(x[1].transcript):'';
+      for(const p of pieces){if(samples.length<SAMPLES){samples.push({main:p,alt:pieces.length===1?alt:''});beep(990);buzz(20);}}
+      log('· mẫu: "'+x[0].transcript+'"'+(alt?' | "'+x[1].transcript+'"':''));
       drawProg();
       if(samples.length>=SAMPLES){finishTrain();return;}
     }
     $('tlive').textContent=part;
   };
-  r.onerror=e=>{if(e.error==='not-allowed'){$('tmore').hidden=false;}};
-  r.onend=()=>{if(tsr!==r||tdone)return;try{r.start();}catch(_){$('tmore').hidden=false;}};
+  r.onerror=e=>{log('✖ thu mẫu lỗi: '+e.error);if(e.error==='not-allowed')$('tmore').hidden=false;};
+  r.onend=()=>{if(tsr!==r||tdone)return;setTimeout(()=>{if(tsr!==r||tdone)return;try{r.start();}catch(_){$('tmore').hidden=false;}},isAndroid?120:40);};
   try{r.start();}catch(_){$('tmore').hidden=false;}
 }
+function sampleSet(){const s=new Set();for(const x of samples){s.add(x.main);if(x.alt&&x.alt.length>=2)s.add(x.alt);}return[...s];}
 function finishTrain(){
   tdone=true;stopTrainSR();$('tlive').textContent='';
-  const n=$('nick').value.trim(),uniq=[...new Set(samples)];
-  const res=$('tres');res.textContent='';
-  // mẫu của người này có bị nhầm sang người khác không?
-  const others=contacts.filter(c=>c!==tc);
+  const n=$('nick').value.trim(),uniq=sampleSet(),res=$('tres');res.textContent='';
   const clash=new Map();
-  for(const s of uniq)for(const o of others){const sc=Math.max(...variantsOf(o).map(v=>sim(s,v)));if(sc>=MATCH_MIN)clash.set(o.name,(clash.get(o.name)||0)+1);}
-  const g=el('div','good','Đã học '+uniq.length+' cách máy nghe giọng bạn gọi "Hey '+n+'".');res.append(g);
+  for(const s of uniq)for(const o of contacts.filter(c=>c!==tc)){const sc=Math.max(...variantsOf(o).map(v=>sim(s,v)));if(sc>=MATCH_MIN)clash.set(o.name,(clash.get(o.name)||0)+1);}
+  res.append(el('div','good','Đã học '+uniq.length+' cách máy nghe giọng bạn gọi "Hey '+n+'".'));
   for(const [name,k] of clash)res.append(el('div','warn','⚠️ '+k+' mẫu nghe giống nickname của '+name+'. Nên đổi nickname khác hẳn để tránh gửi nhầm.'));
   $('tsave').hidden=false;$('tstop').textContent='Huỷ, không lưu';
 }
 $('tsave').onclick=()=>{
-  tc.nick=$('nick').value.trim();tc.variants=[...new Set(samples)];save();
+  tc.nick=$('nick').value.trim();tc.variants=sampleSet();save();
   closeTrain();renderList();if(cur===tc)openChat(tc);
   say('Đã lưu: gọi "Hey '+tc.nick+'" để mở chat với '+tc.name);
 };
 
 showList();
+log('Khởi động · '+(isAndroid?'Android':'máy khác')+' · '+(SR?'có':'không có')+' nhận giọng · chế độ '+(solo?'TÁCH':'song song'));
 if(location.protocol!=='https:'&&location.hostname!=='localhost'&&location.hostname!=='127.0.0.1')say('Cần mở qua https (GitHub Pages) để dùng micro');
 }
 </script>
