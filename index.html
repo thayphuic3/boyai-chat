@@ -189,7 +189,7 @@ function start(){
   if(navigator.vibrate)navigator.vibrate(30);
   timer=setInterval(()=>{const ms=Date.now()-t0;rt.textContent=fmt(ms/1000);if(ms>=MAX_MS)stop(true);},200);
   meter();
-  listen();
+  if(!handsRec)listen();else sr=null;
 }
 
 // đo âm lượng để vẽ dạng sóng
@@ -216,7 +216,6 @@ function listen(){
       for(let i=0;i<e.results.length;i++){const r=e.results[i];if(r.isFinal)fin+=r[0].transcript+' ';else part+=r[0].transcript;}
       srText=fin;srPartial=part;
       const show=(fin+part).trim();live.hidden=!show;live.textContent=show;
-      if(handsRec&&/\bgui di[\s.!]*$/.test(plain(show))){srText=show.replace(/\s*\S+\s+\S+[\s.!]*$/,'');srPartial='';stop(true);}
     };
     sr.onstart=()=>{srOk=true;};
     sr.onerror=()=>{};
@@ -227,14 +226,13 @@ function listen(){
 
 function stop(keep){
   if(!recording)return;
-  const wasHands=handsRec;handsRec=false;
+  const wasHands=handsRec;handsRec=false;if(wasHands)afterHandsRec();
   recording=false;clearInterval(timer);clearInterval(level);
   mic.classList.remove('rec','cancel');recbar.hidden=true;live.hidden=true;txt.style.visibility='';
   const ms=Date.now()-t0;
   if(sr){try{sr.stop();}catch(_){}}
   const doneSR=new Promise(r=>{if(!sr)return r();sr.onend=()=>r();setTimeout(r,1200);});
   rec.onstop=async()=>{
-    if(wasHands&&hands)setTimeout(startWake,900);
     if(!keep){say('Đã huỷ ghi âm');return;}
     if(ms<MIN_MS){say('Giữ nút lâu hơn để ghi âm');return;}
     await doneSR;
@@ -248,47 +246,83 @@ function stop(keep){
 function squash(a,n){if(!a.length)return[];const out=[];for(let i=0;i<n;i++){const s=Math.floor(i*a.length/n),e=Math.max(s+1,Math.floor((i+1)*a.length/n));let m=0;for(let j=s;j<e;j++)m=Math.max(m,a[j]||0);out.push(m);}return out;}
 
 // ===== Rảnh tay: gọi "Hey BoyAI" để bắt đầu ghi =====
+// Một bộ nghe (ear) chạy suốt: lúc chờ thì dò lời gọi, lúc ghi thì lấy chữ.
+// Không tắt/bật lại giữa các tin nhắn, vì Chrome trên điện thoại hay chặn
+// việc tự bật lại micro khi người dùng không chạm.
 const QUIET_MS=2000;   // im lặng bao lâu thì tự gửi
-let hands=false,handsRec=false,lastLoud=0,wakeSR=null,wakeLock=null;
+let hands=false,handsRec=false,paused=false,lastLoud=0,ear=null,wakeLock=null;
+let floor=0,lastLen=0,wakeIdx=0;
 const hf=$('hf');
-const plain=s=>[...s].map(c=>c.normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[đĐ]/,'d').toLowerCase()[0]||' ').join('');
+const plain=s=>[...s].map(c=>c.normalize('NFD').replace(/[̀-ͯ]/g,'').replace(/[đĐ]/,'d').toLowerCase()[0]||' ').join('');
 const WAKE=/\b(hey|hay|hei|he|hi)\s*(boy|boi|bo i|bui)\s*(a\s*i|ai|ay|ei|e i)?\b/;
 function beep(f){try{actx=actx||new (window.AudioContext||window.webkitAudioContext)();const o=actx.createOscillator(),g=actx.createGain();o.frequency.value=f;g.gain.setValueAtTime(.2,actx.currentTime);g.gain.exponentialRampToValueAtTime(.001,actx.currentTime+.25);o.connect(g).connect(actx.destination);o.start();o.stop(actx.currentTime+.25);}catch(_){}}
-function hfUI(){hf.classList.toggle('on',hands);hf.setAttribute('aria-pressed',hands);hf.textContent=hands?'👂 Đang chờ':'👋 Rảnh tay';}
-function startWake(){
-  if(!hands||recording)return;
-  try{
-    wakeSR=new SR();wakeSR.lang=LANG;wakeSR.continuous=true;wakeSR.interimResults=true;
-    wakeSR.onresult=e=>{
-      let s='';for(let i=e.resultIndex;i<e.results.length;i++)s+=e.results[i][0].transcript+' ';
-      if(WAKE.test(plain(s))){const w=wakeSR;wakeSR=null;try{w.abort();}catch(_){}wakeHit();}
-    };
-    wakeSR.onerror=e=>{if(e.error==='not-allowed'||e.error==='service-not-allowed'){hands=false;hfUI();say('Trình duyệt không cho nghe liên tục');}};
-    wakeSR.onend=()=>{if(wakeSR&&hands&&!recording)setTimeout(()=>{if(hands&&!recording){try{wakeSR.start();}catch(_){startWake();}}},300);};
-    wakeSR.start();
-  }catch(_){setTimeout(startWake,1000);}
+function hfUI(){
+  hf.classList.toggle('on',hands&&!paused);hf.setAttribute('aria-pressed',hands);
+  hf.textContent=!hands?'👋 Rảnh tay':paused?'👆 Chạm để nghe tiếp':'👂 Đang chờ';
 }
+function makeEar(){
+  const r=new SR();r.lang=LANG;r.continuous=true;r.interimResults=true;
+  r.onresult=e=>{
+    lastLen=e.results.length;
+    if(!recording){
+      let s='';for(let i=Math.max(e.resultIndex,floor);i<e.results.length;i++)s+=e.results[i][0].transcript+' ';
+      if(WAKE.test(plain(s))){wakeIdx=Math.max(e.resultIndex,floor);wakeHit();}
+      return;
+    }
+    if(!handsRec)return;
+    srOk=true;let fin='',part='';
+    for(let i=wakeIdx;i<e.results.length;i++){const x=e.results[i];if(x.isFinal)fin+=x[0].transcript+' ';else part+=x[0].transcript+' ';}
+    // bỏ lời gọi "Hey BoyAI" ở đầu
+    const all=fin+part,m=plain(all).match(WAKE);
+    let cut=m&&m.index<6?m.index+m[0].length:0;
+    if(cut>=fin.length){part=part.slice(cut-fin.length);fin='';}else fin=fin.slice(cut);
+    srText=fin;srPartial=part;
+    const show=(fin+part).trim();live.hidden=!show;live.textContent=show;
+    if(/\bgui di[\s.!]*$/.test(plain(show))){srText=show.replace(/\s*\S+\s+\S+[\s.!]*$/,'');srPartial='';stop(true);}
+  };
+  r.onerror=e=>{
+    if(e.error==='not-allowed'||e.error==='service-not-allowed'){pause();}
+    else if(e.error!=='no-speech'&&e.error!=='aborted')say('Lỗi nghe: '+e.error);
+  };
+  r.onend=()=>{
+    floor=0;lastLen=0;wakeIdx=0;
+    if(!hands||paused||ear!==r)return;
+    try{r.start();}catch(_){pause();}   // tự nghe tiếp; nếu máy chặn thì nhờ người dùng chạm
+  };
+  return r;
+}
+function pause(){if(!hands)return;paused=true;hfUI();if(navigator.vibrate)navigator.vibrate([60,60,60]);}
 async function wakeHit(){
   if(!hands||recording)return;
   beep(880);if(navigator.vibrate)navigator.vibrate(40);
   try{await getStream();}catch(_){say('Không mở được micro');return;}
-  setTimeout(()=>{if(!hands||recording)return;cancelled=false;handsRec=true;start();hint.textContent='Ngừng nói 2 giây hoặc nói "gửi đi"';},250);
+  if(!hands||recording)return;
+  cancelled=false;handsRec=true;srText='';srPartial='';start();
+  hint.textContent='Ngừng nói 2 giây hoặc nói "gửi đi"';
+}
+function afterHandsRec(){floor=lastLen;}   // không bắt lại lời gọi cũ
+async function earOn(){
+  try{actx=actx||new (window.AudioContext||window.webkitAudioContext)();actx.resume();}catch(_){}
+  try{wakeLock=await navigator.wakeLock.request('screen');}catch(_){}
+  paused=false;floor=0;lastLen=0;
+  if(!ear)ear=makeEar();
+  try{ear.start();}catch(_){/* đang chạy sẵn */}
+  hfUI();
 }
 hf.onclick=async()=>{
+  if(hands&&paused){earOn();return;}
   if(hands){
-    hands=false;hfUI();const w=wakeSR;wakeSR=null;try{w&&w.abort();}catch(_){}
+    hands=false;paused=false;hfUI();const r=ear;ear=null;try{r&&r.abort();}catch(_){}
     if(recording)stop(false);
     try{wakeLock&&wakeLock.release();}catch(_){}wakeLock=null;
     say('Đã tắt rảnh tay');return;
   }
   if(!SR||!window.MediaRecorder){say('Rảnh tay cần Chrome để chạy');return;}
   try{await getStream();}catch(_){say('Bạn chưa cho phép dùng micro');return;}
-  try{actx=actx||new (window.AudioContext||window.webkitAudioContext)();actx.resume();}catch(_){}
-  try{wakeLock=await navigator.wakeLock.request('screen');}catch(_){}
-  hands=true;hfUI();startWake();
+  hands=true;await earOn();
   say('Nói "Hey BoyAI" để bắt đầu ghi âm');
 };
-document.addEventListener('visibilitychange',async()=>{if(hands&&document.visibilityState==='visible'){try{wakeLock=await navigator.wakeLock.request('screen');}catch(_){}if(!recording&&!wakeSR)startWake();}});
+document.addEventListener('visibilitychange',()=>{if(hands&&document.visibilityState==='visible'){try{navigator.wakeLock.request('screen').then(l=>wakeLock=l).catch(()=>{});}catch(_){}if(!paused&&ear){try{ear.start();}catch(_){}}}});
 
 // tin nhắn mở đầu
 addText('Chào bạn 👋 Giữ nút micro để gửi tin nhắn thoại nhé. Bấm "Dịch sang chữ" dưới đoạn ghi âm để xem nội dung. Muốn khỏi chạm: bấm "👋 Rảnh tay" một lần rồi gọi "Hey BoyAI".',false);
